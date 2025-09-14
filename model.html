@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AI Basketball (ONNX) Visualization</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+  <style>
+    :root{
+      --bg:#f0f2f5; --line:#d9dbe1; --ball:#ff8c00; --back:#ffffff; --rim:#ff6347; --shadow:rgba(0,0,0,0.1);
+    }
+    html,body{height:100%;margin:0;background:var(--bg);display:flex;align-items:center;justify-content:center;font-family:Inter,system-ui;}
+    #game-container{width:90vw;max-width:900px;aspect-ratio:4/3;background:var(--bg);border-radius:12px;box-shadow:0 10px 30px var(--shadow);position:relative;overflow:hidden}
+    canvas{width:100%;height:100%;display:block}
+    #loader{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#8a8a8a}
+    .dot{width:12px;height:12px;border-radius:50%;background:#8a8a8a;animation:pulse 1.4s infinite}
+    @keyframes pulse{0%{transform:scale(.8);opacity:.5}50%{transform:scale(1.2);opacity:1}100%{transform:scale(.8);opacity:.5}}
+    #debug{position:absolute;left:12px;top:12px;background:rgba(255,255,255,0.85);padding:8px;border-radius:6px;font-size:12px}
+  </style>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div id="loader">
+      <div class="dot"></div>
+      <div>Loading AI model (ONNX)...</div>
+    </div>
+    <div id="debug" style="display:none"></div>
+  </div>
+
+<script>
+(async function(){
+  // Canvas + DOM
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const loader = document.querySelector('#loader');
+  const debugEl = document.getElementById('debug');
+
+  // Constants (mirror Python env scaling used previously)
+  const SCREEN_WIDTH = 800;
+  const SCREEN_HEIGHT = 600;
+  const BALL_RADIUS = 15;
+  const GRAVITY_PER_SEC = 15.0; // as in Python
+  // We'll apply gravity per frame as 15.0 / 60 (assuming ~60fps)
+  const GRAVITY = GRAVITY_PER_SEC / 60.0;
+  const BALL_BOUNCE = 0.7;
+  const RIM_BOUNCE = 0.8;
+  const BACKBOARD_BOUNCE = 0.6;
+  const LAUNCH_POSITION = { x: 100, y: SCREEN_HEIGHT/2 };
+  const MAX_LAUNCH_POWER = 1000;
+  const POWER_INCREMENT = 15;
+  const ANGLE_INCREMENT = 0.05;
+
+  // Game state
+  let ortSession = null;
+  let animationId = null;
+  let lastActionTime = 0;
+  const ACTION_HZ = 30;
+  const actionDelay = 1000 / ACTION_HZ; // ms
+
+  const game = {
+    state: 'loading', // aiming, shot_in_progress, ended
+    ball: { x: LAUNCH_POSITION.x, y: LAUNCH_POSITION.y, vx: 0, vy: 0 },
+    hoop: { backboard: {}, rim: {} },
+    launchAngle: Math.PI / 4,
+    launchPower: MAX_LAUNCH_POWER * 0.7,
+    isScored: false,
+    passThroughLine: false,
+    hasShot: false
+  };
+
+  // Resize canvas to logical pixels
+  function resizeCanvas(){
+    canvas.width = SCREEN_WIDTH;
+    canvas.height = SCREEN_HEIGHT;
+  }
+
+  // Initialize game: random rim height
+  function resetGame(){
+    if (animationId) cancelAnimationFrame(animationId);
+    game.state = 'aiming';
+    game.ball.x = LAUNCH_POSITION.x;
+    game.ball.y = LAUNCH_POSITION.y;
+    game.ball.vx = 0;
+    game.ball.vy = 0;
+    game.launchAngle = Math.PI / 4;
+    game.launchPower = MAX_LAUNCH_POWER * 0.7;
+    game.isScored = false;
+    game.passThroughLine = false;
+    game.hasShot = false;
+
+    const minHoopY = Math.floor(SCREEN_HEIGHT/2 - 125);
+    const maxHoopY = Math.floor(SCREEN_HEIGHT/2 + 50);
+    const randomYTop = Math.floor(Math.random() * (maxHoopY - minHoopY + 1)) + minHoopY;
+
+    game.hoop.backboard = { x: SCREEN_WIDTH - 100, y: randomYTop, width: 10, height: 150 };
+    game.hoop.rim = { x: game.hoop.backboard.x - 80, y: randomYTop + 65, width: 80, height: 5 };
+
+    // start loop
+    lastFrameTime = performance.now();
+    animationId = requestAnimationFrame(loop);
+  }
+
+  // Build observation consistent with original JS env (7 elements)
+  function getObservationArray(){
+    // rim center
+    const rimCenterX = game.hoop.rim.x + game.hoop.rim.width / 2;
+    const rimCenterY = game.hoop.rim.y;
+    // velocities: stored as pixels/frame here; convert to pixels/sec
+    const velXPerSec = game.ball.vx * 60.0;
+    const velYPerSec = game.ball.vy * 60.0;
+    const obs = new Float32Array(7);
+    obs[0] = (game.ball.x / SCREEN_WIDTH) * 2 - 1;
+    obs[1] = (game.ball.y / SCREEN_HEIGHT) * 2 - 1;
+    obs[2] = clamp(velXPerSec / 500.0, -1.0, 1.0);
+    obs[3] = clamp(velYPerSec / 500.0, -1.0, 1.0);
+    obs[4] = (rimCenterX / SCREEN_WIDTH) * 2 - 1;
+    obs[5] = (rimCenterY / SCREEN_HEIGHT) * 2 - 1;
+    obs[6] = game.isScored ? 1.0 : 0.0;
+    return obs;
+  }
+
+  // Utility
+  function clamp(v,min,max){ return Math.min(Math.max(v,min),max); }
+
+  // Run ONNX inference — returns action index (0..4)
+  async function runInference(obsArray){
+    try {
+      // create tensor — the session expects shape [1,7] float32
+      const inputTensor = new ort.Tensor('float32', obsArray, [1, obsArray.length]);
+      // try to run using the correct input name(s)
+      const feeds = {};
+      // infer input name: use first input name of session
+      const inputNames = ortSession.inputNames;
+      const inputName = inputNames && inputNames.length ? inputNames[0] : 'observation';
+      feeds[inputName] = inputTensor;
+
+      const results = await ortSession.run(feeds);
+      // results is an object mapping outputName -> Tensor
+      const outVals = Object.values(results);
+      if (!outVals || outVals.length === 0) {
+        console.warn('ONNX inference: no outputs');
+        return 4;
+      }
+      // take first output tensor data (Float32Array or TypedArray)
+      const logits = outVals[0].data;
+      // logits might be shape [1, n], flatten; find argmax
+      let bestIdx = 0;
+      let bestVal = Number.NEGATIVE_INFINITY;
+      for (let i=0;i<logits.length;i++){
+        if (logits[i] > bestVal){ bestVal = logits[i]; bestIdx = i; }
+      }
+      return bestIdx;
+    } catch (err){
+      console.error("ONNX inference error:", err);
+      return 4; // fallback to shoot to avoid stalling
+    }
+  }
+
+  // Map action -> modify aim or shoot
+  function applyAction(action){
+    // actions mapping should match training:
+    // 0: angle increase (right), 1: angle decrease (left)
+    // 2: power up, 3: power down, 4: shoot
+    if (game.state !== 'aiming') return;
+    if (action === 0) game.launchAngle += ANGLE_INCREMENT;
+    else if (action === 1) game.launchAngle -= ANGLE_INCREMENT;
+    else if (action === 2) game.launchPower += POWER_INCREMENT;
+    else if (action === 3) game.launchPower -= POWER_INCREMENT;
+    else if (action === 4) {
+      // shoot
+      game.state = 'shot_in_progress';
+      game.hasShot = true;
+      // convert launchPower (units like Python) to pixels/frame
+      const powerScale = 1.0 / 60.0;
+      game.ball.vx = game.launchPower * Math.cos(game.launchAngle) * powerScale;
+      game.ball.vy = -game.launchPower * Math.sin(game.launchAngle) * powerScale;
+    }
+    // clamp
+    game.launchAngle = clamp(game.launchAngle, 0, Math.PI/2);
+    game.launchPower = clamp(game.launchPower, 0, MAX_LAUNCH_POWER);
+  }
+
+  // Physics & collision with fixes
+  function updatePhysicsFrame(){
+    if (game.state !== 'shot_in_progress') return;
+
+    // gravity per frame
+    game.ball.vy += GRAVITY;
+
+    // integrate (velocities stored as pixels/frame)
+    game.ball.x += game.ball.vx;
+    game.ball.y += game.ball.vy;
+
+    const ballLeft = game.ball.x - BALL_RADIUS;
+    const ballRight = game.ball.x + BALL_RADIUS;
+    const ballTop = game.ball.y - BALL_RADIUS;
+    const ballBottom = game.ball.y + BALL_RADIUS;
+
+    // ground collision
+    if (ballBottom >= SCREEN_HEIGHT - 50){
+      game.ball.y = SCREEN_HEIGHT - 50 - BALL_RADIUS;
+      game.ball.vy *= -BALL_BOUNCE;
+    }
+
+    // rim scoring pass-through logic first (so falling through registers)
+    const rim = game.hoop.rim;
+    if (!game.isScored){
+      if (game.ball.x > rim.x && game.ball.x < rim.x + rim.width){
+        // if ball passed above rim and then below rim -> score
+        if (game.ball.y < rim.y && game.ball.vy > 0 && !game.passThroughLine){
+          game.passThroughLine = true;
+        }
+        if (game.ball.y > rim.y && game.passThroughLine){
+          game.isScored = true;
+          game.state = 'ended';
+          return;
+        }
+      }
+    }
+
+    // backboard collision — use prev horizontal velocity to decide push direction; add small vy perturbation
+    const bb = game.hoop.backboard;
+    if (!game.isScored &&
+        ballRight > bb.x && ballLeft < bb.x + bb.width &&
+        ballBottom > bb.y && ballTop < bb.y + bb.height) {
+
+      const prevVx = game.ball.vx;
+      game.ball.vx = -prevVx * BACKBOARD_BOUNCE;
+      if (prevVx > 0){
+        // came from left->right hitting backboard: place left
+        game.ball.x = bb.x - BALL_RADIUS - 1;
+      } else {
+        // came from right->left (unlikely), place to right
+        game.ball.x = bb.x + bb.width + BALL_RADIUS + 1;
+      }
+      // small perturbation in y to avoid sticking
+      game.ball.vy += (Math.random() - 0.5) * 2.0;
+    }
+
+    // rim collision — ignore when ball is above rim and falling through
+    if (!game.isScored &&
+        ballRight > rim.x && ballLeft < rim.x + rim.width &&
+        ballBottom > rim.y && ballTop < rim.y + rim.height) {
+
+      // If ball is above the rim and moving downward, treat as pass-through (no bounce)
+      if (game.ball.y < rim.y && game.ball.vy > 0){
+        // do nothing; allow pass-through / scoring logic handled above
+      } else {
+        // collided from side or from below — reflect vertical velocity and reposition to avoid overlap
+        if (game.ball.vy > 0){
+          // moving downwards colliding with underside? place above rim top
+          game.ball.y = rim.y - BALL_RADIUS - 1;
+        } else {
+          // moving upward hitting bottom of rim -> push below rim
+          game.ball.y = rim.y + rim.height + BALL_RADIUS + 1;
+        }
+        game.ball.vy *= -RIM_BOUNCE;
+      }
+    }
+
+    // if ball far off screen -> end
+    if (game.ball.x < -BALL_RADIUS*3 || game.ball.x > SCREEN_WIDTH + BALL_RADIUS*3 || game.ball.y > SCREEN_HEIGHT + BALL_RADIUS*3){
+      game.state = 'ended';
+    }
+  }
+
+  // drawing
+  function draw(){
+    // background
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--bg') || '#f0f2f5';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    // floor line
+    ctx.fillStyle = '#d9dbe1';
+    ctx.fillRect(0, canvas.height - 50, canvas.width, 5);
+
+    // backboard
+    ctx.fillStyle = '#ffffff';
+    const bb = game.hoop.backboard;
+    ctx.fillRect(bb.x, bb.y, bb.width, bb.height);
+
+    // rim
+    ctx.fillStyle = '#ff6347';
+    const rim = game.hoop.rim;
+    ctx.fillRect(rim.x, rim.y, rim.width, rim.height);
+
+    // aiming indicator
+    if (game.state === 'aiming'){
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(game.ball.x, game.ball.y);
+      const lineLen = 40 + (game.launchPower / MAX_LAUNCH_POWER) * 60;
+      const ex = game.ball.x + lineLen * Math.cos(game.launchAngle);
+      const ey = game.ball.y - lineLen * Math.sin(game.launchAngle);
+      ctx.lineTo(ex, ey);
+      ctx.setLineDash([6,6]);
+      ctx.strokeStyle = 'rgba(255,140,0,0.8)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // ball
+    ctx.beginPath();
+    ctx.fillStyle = '#ff8c00';
+    ctx.arc(game.ball.x, game.ball.y, BALL_RADIUS, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // loop
+  let lastFrameTime = performance.now();
+  async function loop(now){
+    const dtMs = now - lastFrameTime;
+    lastFrameTime = now;
+
+    // Action step when aiming: only at limited frequency
+    if (game.state === 'aiming'){
+      if (!lastActionTime || (now - lastActionTime) > actionDelay){
+        // build observation -> run ONNX -> apply action
+        const obs = getObservationArray();
+        const action = await runInference(obs);
+        applyAction(action);
+        lastActionTime = now;
+      }
+    } else if (game.state === 'shot_in_progress'){
+      // physics update per frame (velocities stored pixels/frame)
+      updatePhysicsFrame();
+    } else if (game.state === 'ended'){
+      // wait brief, then reset
+      setTimeout(resetGame, 1000);
+      draw();
+      return;
+    }
+
+    draw();
+    animationId = requestAnimationFrame(loop);
+  }
+
+  // ONNX model load
+  async function loadONNX(){
+    try {
+      // create session using relative path to model.onnx; ensure model.onnx is served by same origin
+      ortSession = await ort.InferenceSession.create('./model.onnx');
+      console.log('ONNX session created. Inputs:', ortSession.inputNames, 'Outputs:', ortSession.outputNames);
+      return true;
+    } catch (e){
+      console.error('Failed to load ONNX model:', e);
+      return false;
+    }
+  }
+
+  // small helper: expose observation creation externally
+  function getObservationArray(){
+    return getObservationArray_internal();
+  }
+
+  // internal obs builder
+  function getObservationArray_internal(){
+    // replicate previous JS env normalization (7-element)
+    const rimCenterX = game.hoop.rim.x + game.hoop.rim.width/2;
+    const rimCenterY = game.hoop.rim.y;
+    const velXPerSec = game.ball.vx * 60.0;
+    const velYPerSec = game.ball.vy * 60.0;
+    const arr = new Float32Array(7);
+    arr[0] = (game.ball.x / SCREEN_WIDTH) * 2 - 1;
+    arr[1] = (game.ball.y / SCREEN_HEIGHT) * 2 - 1;
+    arr[2] = clamp(velXPerSec / 500.0, -1.0, 1.0);
+    arr[3] = clamp(velYPerSec / 500.0, -1.0, 1.0);
+    arr[4] = (rimCenterX / SCREEN_WIDTH) * 2 - 1;
+    arr[5] = (rimCenterY / SCREEN_HEIGHT) * 2 - 1;
+    arr[6] = game.isScored ? 1.0 : 0.0;
+    return arr;
+  }
+
+  // run inference wrapper (uses first output tensor)
+  async function runInference(observationFloat32Array){
+    if (!ortSession) return 4;
+    try {
+      const inputName = (ortSession.inputNames && ortSession.inputNames.length) ? ortSession.inputNames[0] : 'observation';
+      const tensor = new ort.Tensor('float32', observationFloat32Array, [1, observationFloat32Array.length]);
+      const feeds = {};
+      feeds[inputName] = tensor;
+      const results = await ortSession.run(feeds);
+      // use first output
+      const outVals = Object.values(results);
+      if (!outVals || outVals.length === 0) return 4;
+      const data = outVals[0].data;
+      // choose argmax
+      let bestIdx = 0; let bestVal = -Infinity;
+      for (let i=0;i<data.length;i++){
+        if (data[i] > bestVal){ bestVal = data[i]; bestIdx = i; }
+      }
+      return bestIdx;
+    } catch (err){
+      console.error('Inference error:', err);
+      return 4;
+    }
+  }
+
+  // initial setup
+  resizeCanvas();
+  // attempt to load ONNX model
+  const ok = await loadONNX();
+  if (!ok){
+    loader.innerHTML = '<div style="color:#a00">Failed to load model.onnx</div>';
+    return;
+  }
+  // hide loader & show debug
+  loader.style.display = 'none';
+  debugEl.style.display = 'block';
+
+  // start game
+  resetGame();
+
+  // expose debug info update
+  (function debugLoop(){
+    debugEl.innerText = `state: ${game.state}\nangle: ${(game.launchAngle*180/Math.PI).toFixed(1)}°\npower: ${game.launchPower.toFixed(0)}\nhasShot: ${game.hasShot}\nisScored: ${game.isScored}`;
+    setTimeout(debugLoop, 200);
+  })();
+
+})();
+</script>
+</body>
+</html>
